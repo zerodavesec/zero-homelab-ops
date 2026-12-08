@@ -1,0 +1,371 @@
+---
+- name: Install Elasticsearch and Kibana
+  hosts: elastic
+  become: true
+  gather_facts: true
+  vars:
+    elastic_ip: '{{ ansible_facts.default_ipv4.address }}'
+    public_url: 'https://{{ elastic_ip }}:5601'
+    results_path: "{{ lookup('ansible.builtin.env', 'PWD') }}/results.yaml"
+    failure_log: /var/log/elastic-install-ansible.log
+    credentials: {}
+    installation_failed: false
+
+  pre_tasks:
+    - name: Require one fresh Debian or Ubuntu target with a primary IPv4 address
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - ansible_facts.os_family == 'Debian'
+          - ansible_facts.default_ipv4.address is defined
+        fail_msg: This installer requires one Debian/Ubuntu target with a primary IPv4 address.
+    - name: Check for results in the controller's current working directory
+      ansible.builtin.stat:
+        path: '{{ results_path }}'
+      delegate_to: localhost
+      become: false
+      register: existing_results
+    - name: Check for an existing Elasticsearch installation on the VM
+      ansible.builtin.stat:
+        path: /etc/elasticsearch/elasticsearch.yml
+      register: existing_install
+    - name: Refuse to overwrite an existing installation or results file
+      ansible.builtin.assert:
+        that:
+          - not existing_results.stat.exists
+          - not existing_install.stat.exists
+        fail_msg: Existing installation or results.yaml found; nothing changed.
+        
+  tasks:
+    - name: Install and configure the Elastic Stack
+      block:
+        - name: Install prerequisites
+          ansible.builtin.apt:
+            name: [ca-certificates, curl, gnupg, apt-transport-https, openssl]
+            state: present
+            update_cache: true
+          no_log: true
+        - name: Download the Elastic signing key
+          ansible.builtin.get_url:
+            url: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+            dest: /usr/share/keyrings/elasticsearch-keyring.asc
+            owner: root
+            group: root
+            mode: '0644'
+        - name: Add the Elastic 9.x repository
+          ansible.builtin.apt_repository:
+            repo: deb [signed-by=/usr/share/keyrings/elasticsearch-keyring.asc] https://artifacts.elastic.co/packages/9.x/apt stable main
+            filename: elastic-9.x
+            state: present
+            mode: '0644'
+        - name: Install Elasticsearch and Kibana without displaying package passwords
+          ansible.builtin.apt:
+            name: [elasticsearch, kibana]
+            state: present
+            update_cache: true
+          no_log: true
+        - name: Start Elasticsearch to complete automatic security configuration
+          ansible.builtin.systemd_service:
+            name: elasticsearch
+            enabled: true
+            state: started
+            daemon_reload: true
+        - name: Remove generated bindings and the bootstrap setting
+          ansible.builtin.replace:
+            path: /etc/elasticsearch/elasticsearch.yml
+            regexp: '(?m)^[ \t]*(network\.host|http\.host|transport\.host|discovery\.type|cluster\.initial_master_nodes):[^\n]*\n'
+            replace: ''
+        - name: Configure Elasticsearch bindings and single-node discovery
+          ansible.builtin.blockinfile:
+            path: /etc/elasticsearch/elasticsearch.yml
+            block: |
+              network.host: "{{ elastic_ip }}"
+              http.host: "{{ elastic_ip }}"
+              transport.host: "{{ elastic_ip }}"
+              discovery.type: single-node
+        - name: Create the Elasticsearch systemd override directory
+          ansible.builtin.file:
+            path: /etc/systemd/system/elasticsearch.service.d
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+        - name: Enable Elasticsearch journal logging through an override
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/elasticsearch.service.d/logging.conf
+            owner: root
+            group: root
+            mode: '0644'
+            content: |
+              [Service]
+              ExecStart=
+              ExecStart=/usr/share/elasticsearch/bin/systemd-entrypoint -p ${PID_DIR}/elasticsearch.pid
+        - name: Restart Elasticsearch with the configured bindings
+          ansible.builtin.systemd_service:
+            name: elasticsearch
+            state: restarted
+            daemon_reload: true
+        - name: Generate the final elastic password without displaying it yet
+          ansible.builtin.command:
+            argv:
+              - /usr/share/elasticsearch/bin/elasticsearch-reset-password
+              - --batch
+              - --auto
+              - --silent
+              - -u
+              - elastic
+              - --url
+              - 'https://{{ elastic_ip }}:9200'
+          register: password_reset
+          no_log: true
+        - name: Retain the generated password
+          ansible.builtin.set_fact:
+            credentials: '{{ credentials | combine({"elastic_password": password_reset.stdout | trim}) }}'
+          no_log: true
+        - name: Save the password immediately in the controller's working directory
+          ansible.builtin.copy:
+            dest: '{{ results_path }}'
+            content: '{{ credentials | to_nice_yaml }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+          no_log: true
+        - name: Verify the password against Elasticsearch over trusted HTTPS
+          ansible.builtin.uri:
+            url: 'https://{{ elastic_ip }}:9200/'
+            url_username: elastic
+            url_password: '{{ credentials.elastic_password }}'
+            force_basic_auth: true
+            ca_path: /etc/elasticsearch/certs/http_ca.crt
+            validate_certs: true
+            status_code: 200
+            timeout: 15
+          no_log: true
+        - name: Create the self-signed Kibana TLS certificate with an IP SAN
+          ansible.builtin.command:
+            argv:
+              - openssl
+              - req
+              - -x509
+              - -newkey
+              - rsa:3072
+              - -nodes
+              - -sha256
+              - -days
+              - '825'
+              - -subj
+              - /CN=kibana
+              - -addext
+              - 'subjectAltName=IP:{{ elastic_ip }}'
+              - -keyout
+              - /etc/kibana/kibana-server.key
+              - -out
+              - /etc/kibana/kibana-server.crt
+          no_log: true
+        - name: Set certificate and private-key permissions
+          ansible.builtin.file:
+            path: '/etc/kibana/kibana-server.{{ item.ext }}'
+            owner: root
+            group: kibana
+            mode: '{{ item.mode }}'
+          loop:
+            - {ext: key, mode: '0640'}
+            - {ext: crt, mode: '0644'}
+        - name: Generate three independent Kibana encryption keys
+          ansible.builtin.command:
+            argv: [openssl, rand, -hex, '32']
+          loop: [saved_objects, reporting, security]
+          register: generated_keys
+          no_log: true
+        - name: Retain the Kibana URL and encryption keys
+          ansible.builtin.set_fact:
+            credentials: >-
+              {{ credentials | combine({
+                'kibana_url': public_url,
+                'saved_objects_key': generated_keys.results[0].stdout | trim,
+                'reporting_key': generated_keys.results[1].stdout | trim,
+                'security_key': generated_keys.results[2].stdout | trim
+              }) }}
+          no_log: true
+        - name: Read the Kibana certificate and private key for results
+          ansible.builtin.slurp:
+            src: '{{ item }}'
+          loop:
+            - /etc/kibana/kibana-server.key
+            - /etc/kibana/kibana-server.crt
+          register: tls_material
+          no_log: true
+        - name: Retain the TLS material
+          ansible.builtin.set_fact:
+            credentials: >-
+              {{ credentials | combine({
+                'kibana_private_key': tls_material.results[0].content | b64decode,
+                'kibana_certificate': tls_material.results[1].content | b64decode
+              }) }}
+          no_log: true
+        - name: Save TLS material and encryption keys in results.yaml
+          ansible.builtin.copy:
+            dest: '{{ results_path }}'
+            content: '{{ credentials | to_nice_yaml }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+          no_log: true
+        - name: Configure Kibana HTTPS, public URL and encryption keys before startup
+          ansible.builtin.blockinfile:
+            path: /etc/kibana/kibana.yml
+            block: |
+              server.host: "{{ elastic_ip }}"
+              server.publicBaseUrl: "{{ public_url }}"
+              server.ssl.enabled: true
+              server.ssl.certificate: /etc/kibana/kibana-server.crt
+              server.ssl.key: /etc/kibana/kibana-server.key
+              xpack.encryptedSavedObjects.encryptionKey: "{{ credentials.saved_objects_key }}"
+              xpack.reporting.encryptionKey: "{{ credentials.reporting_key }}"
+              xpack.security.encryptionKey: "{{ credentials.security_key }}"
+          no_log: true
+        - name: Generate a Kibana enrollment token
+          ansible.builtin.command:
+            argv:
+              - /usr/share/elasticsearch/bin/elasticsearch-create-enrollment-token
+              - -s
+              - kibana
+              - --url
+              - 'https://{{ elastic_ip }}:9200'
+          register: enrollment
+          no_log: true
+        - name: Retain the enrollment token
+          ansible.builtin.set_fact:
+            credentials: '{{ credentials | combine({"kibana_enrollment_token": enrollment.stdout | trim}) }}'
+          no_log: true
+        - name: Save the enrollment token before using it
+          ansible.builtin.copy:
+            dest: '{{ results_path }}'
+            content: '{{ credentials | to_nice_yaml }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+          no_log: true
+        - name: Enrol Kibana using Elastic's setup command
+          ansible.builtin.command:
+            argv:
+              - /usr/share/kibana/bin/kibana-setup
+              - --enrollment-token
+              - '{{ credentials.kibana_enrollment_token }}'
+              - --silent
+          environment:
+            KBN_PATH_CONF: /etc/kibana
+          no_log: true
+        - name: Locate generated Elasticsearch CA certificates
+          ansible.builtin.find:
+            paths: /var/lib/kibana
+            patterns: 'ca_*.crt'
+            file_type: file
+            recurse: false
+          register: generated_ca
+        - name: Require an enrolled Elasticsearch CA certificate
+          ansible.builtin.assert:
+            that: generated_ca.matched > 0
+            fail_msg: Kibana enrollment did not produce the expected CA certificate.
+        - name: Allow the Kibana service to read its generated CA certificates
+          ansible.builtin.file:
+            path: '{{ item.path }}'
+            owner: root
+            group: kibana
+            mode: '0640'
+          loop: '{{ generated_ca.files }}'
+          loop_control:
+            label: '{{ item.path }}'
+        - name: Set Kibana configuration permissions
+          ansible.builtin.file:
+            path: /etc/kibana/kibana.yml
+            owner: root
+            group: kibana
+            mode: '0640'
+        - name: Check file access as the actual Kibana service account
+          ansible.builtin.command:
+            argv: [runuser, -u, kibana, --, test, -r, '{{ item }}']
+          loop: >-
+            {{ ['/etc/kibana/kibana-server.key', '/etc/kibana/kibana-server.crt', '/etc/kibana/kibana.yml']
+               + (generated_ca.files | map(attribute='path') | list) }}
+          changed_when: false
+        - name: Read the enrolled Kibana configuration
+          ansible.builtin.slurp:
+            src: /etc/kibana/kibana.yml
+          register: enrolled_configuration
+          no_log: true
+        - name: Retain the enrolled configuration including its service token
+          ansible.builtin.set_fact:
+            credentials: '{{ credentials | combine({"enrolled_kibana_configuration": enrolled_configuration.content | b64decode}) }}'
+          no_log: true
+        - name: Save complete results in the controller's working directory
+          ansible.builtin.copy:
+            dest: '{{ results_path }}'
+            content: '{{ credentials | to_nice_yaml }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+          no_log: true
+        - name: Enable and start Kibana with HTTPS configured
+          ansible.builtin.systemd_service:
+            name: kibana
+            enabled: true
+            state: started
+        - name: Wait for the trusted HTTPS login page, not aggregate plugin status
+          ansible.builtin.uri:
+            url: '{{ public_url }}/login'
+            ca_path: /etc/kibana/kibana-server.crt
+            validate_certs: true
+            follow_redirects: all
+            status_code: 200
+            timeout: 15
+          register: login_page
+          until: login_page.status | default(-1) == 200
+          retries: 120
+          delay: 2
+          no_log: true
+        - name: Confirm both services remain active
+          ansible.builtin.command:
+            argv: [systemctl, is-active, --quiet, '{{ item }}']
+          loop: [elasticsearch, kibana]
+          changed_when: false
+      rescue:
+        - name: Record installation failure
+          ansible.builtin.set_fact:
+            installation_failed: true
+            failed_stage: '{{ ansible_failed_task.name }}'
+        - name: Collect Kibana journal automatically
+          ansible.builtin.command:
+            argv: [journalctl, -u, kibana.service, -b, -n, '80', --no-pager, -o, cat]
+          register: kibana_journal
+          changed_when: false
+          failed_when: false
+          no_log: true
+        - name: Save failure details to a root-only log on the target VM
+          ansible.builtin.copy:
+            dest: '{{ failure_log }}'
+            owner: root
+            group: root
+            mode: '0600'
+            content: |
+              Failed stage: {{ failed_stage }}
+              {{ ansible_failed_result | to_nice_yaml }}
+              Kibana journal:
+              {{ kibana_journal.stdout | default('Journal unavailable') }}
+          no_log: true
+      always:
+        - name: Print final connection details and the generated password once
+          ansible.builtin.debug:
+            msg:
+              - "{{ 'Installation failed at: ' ~ failed_stage if installation_failed else 'Installation complete' }}"
+              - 'Kibana: {{ public_url }}'
+              - 'Username: elastic'
+              - 'Password: {{ credentials.elastic_password }}'
+              - 'Secrets: {{ results_path }} on the Ansible controller'
+              - "{{ 'Failure log: ' ~ failure_log ~ ' on the target VM' if installation_failed else 'Self-signed certificate: a browser warning is expected.' }}"
+          when: credentials.elastic_password is defined
+    - name: Report unsuccessful installation without claiming completion
+      ansible.builtin.fail:
+        msg: 'Installation failed at {{ failed_stage }}. Details: {{ failure_log }} on the target VM.'
+      when: installation_failed
+
